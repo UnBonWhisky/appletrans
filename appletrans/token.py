@@ -11,8 +11,9 @@ rejects it (gRPC 7 PERMISSION_DENIED / 16 UNAUTHENTICATED -> AuthError).
 Three providers:
   * StaticToken           -- a fixed token (string, file or environment variable);
   * CachedToken           -- wraps any token source, caches it, re-fetches it only after AuthError;
-  * MescalToken           -- generates tokens offline via appletrans._mescal.generate_token
-                             (fresh signature given a session state; full handshake not ported yet).
+  * MescalToken           -- generates tokens in pure Python with no Apple device: full live
+                             Mescal handshake (GetCertificate/CreateSession) + offline K=F(big2),
+                             blob_a and signature (appletrans._auth + appletrans._mescal).
 """
 import asyncio
 import base64
@@ -20,6 +21,8 @@ import inspect
 import os
 from typing import Awaitable, Callable, Optional, Union
 
+from appletrans import urls
+from appletrans.constants import DEFAULT_USER_AGENT
 from appletrans.models import AuthError
 
 ENV_TOKEN = 'APPLE_TRANSLATE_TOKEN'            # base64 token, or a path to a file containing it
@@ -122,26 +125,66 @@ class CachedToken(TokenProvider):
 
 
 class MescalToken(TokenProvider):
-    """Offline generation through `appletrans._mescal.generate_token`.
+    """Generate `siri-absinthe-token-bin` tokens in pure Python, no Apple device, no emulation.
 
-    `session_state` = dict(key=<16-byte AES key>, blob_a, blob_b, c, field_u32), e.g. built with
-    `appletrans._mescal.session_state_from_token(token_bytes, key)`. Each get() signs a fresh token
-    (new nonce). Without a session state the full Mescal handshake would be needed, which is not
-    ported yet: get() then raises NotImplementedError.
+    Default (stateless) mode: each ``get()`` runs the full Mescal handshake live --
+    GetCertificate -> build_handshake_request (``os.urandom``) -> CreateSession -> complete
+    (K = F(big2)) -> blob_a -> sign -- through :mod:`appletrans._auth` and :mod:`appletrans._mescal`,
+    and returns a fresh base64 token.
+
+    Offline mode: pass ``session_state`` (dict(key, blob_a, blob_b, c, field_u32), e.g. from
+    ``appletrans._mescal.session_state_from_token(token_bytes, key)``) to only re-sign a known
+    session with a new nonce, without any network call.
+
+    :param user_agent: UA for the AuthSession calls (defaults to the library UA).
+    :param service_url: base URL of the service (defaults to the production ring).
+    :param proxy/ssl/timeout: as for :class:`appletrans.Translator`, for the handshake client.
+    :param http_client: reuse an existing ``httpx.AsyncClient`` instead of creating one.
     """
 
     refreshable = True
 
-    def __init__(self, session_state: Optional[dict] = None):
+    def __init__(self, session_state: Optional[dict] = None, *, user_agent: str = DEFAULT_USER_AGENT,
+                 service_url: str = urls.BASE, proxy: Optional[str] = None, ssl=True,
+                 timeout: float = 60.0, http_client=None):
         self.session_state = session_state
+        self.user_agent = user_agent
+        self.service_url = service_url
+        self.proxy = proxy
+        self.ssl = ssl
+        self.timeout = timeout
+        self._client = http_client
+
+    def _new_client(self):
+        import httpx
+        kwargs = dict(http2=True, timeout=self.timeout, verify=self.ssl)
+        if self.proxy:
+            try:
+                return httpx.AsyncClient(proxy=self.proxy, **kwargs)      # httpx >= 0.26
+            except TypeError:  # pragma: nocover
+                return httpx.AsyncClient(proxies=self.proxy, **kwargs)    # httpx < 0.26
+        return httpx.AsyncClient(**kwargs)
 
     async def get(self) -> str:
+        from appletrans import _mescal as mescal
+        if self.session_state is not None:
+            # offline: re-sign a known session (new nonce), no network
+            raw = mescal.sign(dict(self.session_state))
+            return base64.b64encode(raw).decode('ascii')
+        from appletrans import _auth
+        client = self._client
+        own = client is None
+        if own:
+            client = self._new_client()
         try:
-            from appletrans._mescal import generate_token
-        except ImportError:  # pragma: nocover
-            raise NotImplementedError('appletrans._mescal is not available')
-        raw = generate_token(self.session_state)
-        return base64.b64encode(raw).decode('ascii')
+            cert = await _auth.get_certificate(client, self.user_agent, self.service_url)
+            req, state = mescal.build_handshake_request(cert)
+            session_info = await _auth.create_session(client, req, self.user_agent, self.service_url)
+            raw = mescal.build_token_from_session(state, session_info)
+            return base64.b64encode(raw).decode('ascii')
+        finally:
+            if own:
+                await client.aclose()
 
 
 def default_provider() -> Optional[TokenProvider]:

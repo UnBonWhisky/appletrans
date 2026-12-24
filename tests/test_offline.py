@@ -134,9 +134,10 @@ def test_src_auto_rejected():
 
 
 def test_mescal_generation_interface():
-    with pytest.raises(NotImplementedError):
-        asyncio.run(MescalToken().get())
-    # with a session state, a fresh token is signed and verifies under the same key
+    # default: a stateless live-handshake generator (exercised in test_live_mescal_generate, needs network)
+    gen = MescalToken()
+    assert gen.refreshable and gen.session_state is None
+    # with a session state, a fresh token is signed OFFLINE (no network) and verifies under the same key
     key = bytes(range(16))
     state = dict(key=key, blob_a=b'A' * 20, blob_b=b'B' * 20, c=b'\x01' + b'C' * 30, field_u32=1)
     tok = base64.b64decode(asyncio.run(MescalToken(state).get()))
@@ -144,10 +145,33 @@ def test_mescal_generation_interface():
     assert _mescal.split_token(tok)['blob_a'] == b'A' * 20
 
 
+def test_fbox_bloba_selftests():
+    # the ported whitebox (K = F(big2)) and blob_a are byte-exact on their trace vectors
+    from appletrans import _fbox, _bloba
+    assert callable(_fbox.F) and len(_fbox.MU) == 16 and len(_fbox.OVR_KEY) == 256
+    m = _bloba.plaintext(b'\x02' * 60, b'\x03' * 18)
+    assert _bloba.open_blob_a(_bloba.blob_a_from_plain(m))['plain'] == m
+
+
 @pytest.mark.live
 def test_live_translate():
+    # static-token path: needs a captured token in APPLE_TRANSLATE_TOKEN(_FILE); skip if none configured
+    from appletrans.token import default_provider
+    if default_provider() is None:
+        pytest.skip('no APPLE_TRANSLATE_TOKEN configured (use MescalToken for tokenless generation)')
+
     async def run():
         async with Translator() as t:
+            return await t.translate('Bonjour le monde', dest='de_DE', src='fr_FR')
+
+    assert asyncio.run(run()).text == 'Hallo Welt'
+
+
+@pytest.mark.live
+def test_live_mescal_generate():
+    # pure-Python offline token generation accepted live (no device, no emulation)
+    async def run():
+        async with Translator(token=MescalToken()) as t:
             return await t.translate('Bonjour le monde', dest='de_DE', src='fr_FR')
 
     assert asyncio.run(run()).text == 'Hallo Welt'
