@@ -4,6 +4,45 @@ import os.path
 import re
 
 from setuptools import setup, find_packages
+from setuptools.command.install import install as _install
+from setuptools.command.develop import develop as _develop
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _fetch_langid_models(dest):
+    """Download the language-id model data into *dest* at install time.
+
+    Loads the fetcher straight from the source tree (the package may not be on
+    sys.path yet) and verifies each file's SHA-256. A failure here (e.g. no
+    network during install) is reported but not fatal: the data is fetched
+    lazily on first use instead.
+    """
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_appletrans_langid_fetch",
+            os.path.join(HERE, "appletrans", "_langid_fetch.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.download_models(dest, log=lambda m: print(m))
+    except Exception as exc:  # noqa: BLE001 - never break the install over this
+        print("appletrans: could not fetch language-id model data now (%s);" % exc)
+        print("appletrans: it will be downloaded on first use instead.")
+
+
+class install(_install):
+    def run(self):
+        _install.run(self)
+        dest = os.path.join(self.install_lib, "appletrans", "_langid_data")
+        _fetch_langid_models(dest)
+
+
+class develop(_develop):
+    def run(self):
+        _develop.run(self)
+        _fetch_langid_models(os.path.join(HERE, "appletrans", "_langid_data"))
 
 
 def get_file(*paths):
@@ -54,6 +93,9 @@ def install():
                      'Programming Language :: Python :: 3.11',
                      'Programming Language :: Python :: 3.12'],
         packages=find_packages(exclude=['docs', 'tests']),
+        # The language-id model data is NOT bundled; it is downloaded at install
+        # time (see the install/develop commands) and verified by SHA-256.
+        cmdclass={'install': install, 'develop': develop},
         keywords='apple translate translator async',
         install_requires=[
             'httpx[http2]>=0.24',
@@ -66,6 +108,7 @@ def install():
         entry_points={
             'console_scripts': [
                 'appletrans=appletrans.translate:main',
+                'appletrans-fetch-langid=appletrans._langid_fetch:ensure_models',
             ],
         }
     )

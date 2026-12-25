@@ -1,3 +1,5 @@
 include README.rst
 include README.md
 include LICENSE
+# The language-id model data is downloaded at install time, never packaged.
+exclude appletrans/_langid_data/*

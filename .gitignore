@@ -32,3 +32,6 @@ htmlcov/
 token*.txt
 *.token
 test.py
+
+# Language-id model data: downloaded at install time, not committed
+appletrans/_langid_data/

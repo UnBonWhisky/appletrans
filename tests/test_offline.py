@@ -11,7 +11,7 @@ import os
 import httpx
 import pytest
 
-from appletrans import AuthError, Translator, schema
+from appletrans import AuthError, Detected, TranslateError, Translator, schema
 from appletrans import _mescal
 from appletrans._flatbuf import Table
 from appletrans.token import CachedToken, MescalToken, StaticToken
@@ -124,12 +124,29 @@ def test_static_token_auth_error_is_raised():
         asyncio.run(run())
 
 
-def test_src_auto_rejected():
+def test_detect_offline():
+    # on-device language identification (byte-faithful port of Apple's NLLanguageRecognizer):
+    # pure Python, no token, no network.
     async def run():
         async with Translator(token='QUJD') as t:
-            await t.translate('x', dest='de_DE')
+            return await t.detect(['Bonjour le monde comment allez-vous aujourd hui',
+                                   'The quick brown fox jumps over the lazy dog',
+                                   'これは日本語の文章です'])
+    dets = asyncio.run(run())
+    assert all(isinstance(d, Detected) for d in dets)
+    assert [d.lang for d in dets] == ['fr', 'en', 'ja']
+    assert all(0.0 <= d.confidence <= 1.0 for d in dets)
 
-    with pytest.raises(ValueError):
+
+def test_src_auto_unsupported_language():
+    # bare / "auto" src now detects the language on-device; a detected language that Apple
+    # Translate does not offer is reported as TranslateError *before* any network call
+    # (resolution is local), so this is deterministic offline.
+    async def run():
+        async with Translator(token='QUJD') as t:
+            await t.translate('Det här är en svensk mening som handlar om språk', dest='de_DE')
+
+    with pytest.raises(TranslateError):
         asyncio.run(run())
 
 

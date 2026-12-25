@@ -15,9 +15,22 @@ from appletrans.constants import (
     APP_ID, DEFAULT_AUTH_VERSION, DEFAULT_DEVICE_LOCALE, DEFAULT_RAISE_EXCEPTION, DEFAULT_TASK,
     DEFAULT_TIMEOUT, DEFAULT_USER_AGENT, RETURN_CODE_SUCCESS, RETURN_CODE_UNSUPPORTED,
 )
-from appletrans.models import (AuthError, RateLimitError, TranslateError, Translated,
+from appletrans.models import (AuthError, Detected, RateLimitError, TranslateError, Translated,
                                TranslatedPart)
 from appletrans.token import TokenProvider, as_provider
+
+# On-device language identification (Apple's own model, byte-faithful pure-Python port).
+# Imported lazily so a normal `import appletrans` / explicit-source translate never loads the
+# model files nor runs the libm self-check in appletrans._langid.
+_LANGID = None
+
+
+def _langid_identifier():
+    global _LANGID
+    if _LANGID is None:
+        from appletrans import _langid
+        _LANGID = _langid.LanguageIdentifier()
+    return _LANGID
 
 
 class Translator:
@@ -243,8 +256,10 @@ class Translator:
         :param text: the source text, or a list/tuple of texts (sent in ONE batch request).
         :param dest: destination language: Apple locale (``de_DE``), short code (``de``)
                      or name (``german``).
-        :param src: source language (required: the service has no auto-detection --
-                    ``auto``/empty are answered with return_code 1304).
+        :param src: source language (``de_DE`` / ``de`` / ``german``). ``None`` (default) or
+                    ``"auto"`` detects it on-device with Apple's own model (pure Python, offline,
+                    byte-faithful); the server has no auto-detection (it answers ``auto`` with 1304).
+                    Each text's detection is reported in ``Translated.extra_data['detected']``.
         :rtype: Translated, or a list of Translated when a list is passed
 
         Basic usage:
@@ -253,16 +268,18 @@ class Translator:
             >>> r.text
             'Hallo Welt'
         """
-        if src is None or (isinstance(src, str) and src.strip().lower() in ('', 'auto')):
-            raise ValueError('src is required: Apple Translate online has no source '
-                             'auto-detection (server answers 1304 for auto/empty)')
-        src = self._normalize_lang(src, 'source')
         dest = self._normalize_lang(dest, 'destination')
-
         single = isinstance(text, str)
         texts = [text] if single else list(text)
         if not texts:
             return []
+
+        auto = src is None or (isinstance(src, str) and src.strip().lower() in ('', 'auto'))
+        if auto:
+            results = await self._translate_auto(texts, dest)
+            return results[0] if single else results
+
+        src = self._normalize_lang(src, 'source')
         try:
             results = await self._batch(texts, dest, src)
         except (TranslateError, httpx.HTTPError) as e:
@@ -271,6 +288,50 @@ class Translator:
             results = [Translated(src=src, dest=dest, origin=t, text=None,
                                   extra_data={'error': repr(e)}) for t in texts]
         return results[0] if single else results
+
+    async def _translate_auto(self, texts, dest) -> List[Translated]:
+        """Detect each text's source language on-device, then translate, batching texts that
+        share a detected source. Detection is attached to ``extra_data['detected']``."""
+        dets = await self.detect(texts)
+        if isinstance(dets, Detected):
+            dets = [dets]
+        srcs = [self._resolve_detected(d) for d in dets]
+        results = [None] * len(texts)  # type: List[Optional[Translated]]
+
+        groups = {}  # resolved src -> list of indices (preserves batching for same-language texts)
+        for i, s in enumerate(srcs):
+            groups.setdefault(s, []).append(i)
+
+        async def do_group(s, idxs):
+            try:
+                part = await self._batch([texts[i] for i in idxs], dest, s)
+                err = None
+            except (TranslateError, httpx.HTTPError) as e:
+                if self.raise_exception:
+                    raise
+                part, err = None, e
+            for k, i in enumerate(idxs):
+                det = {'lang': dets[i].lang, 'confidence': dets[i].confidence}
+                if part is not None:
+                    part[k].extra_data['detected'] = det
+                    results[i] = part[k]
+                else:
+                    results[i] = Translated(src=s, dest=dest, origin=texts[i], text=None,
+                                            extra_data={'error': repr(err), 'detected': det})
+
+        await asyncio.gather(*(do_group(s, idxs) for s, idxs in groups.items()))
+        return results
+
+    def _resolve_detected(self, d: Detected) -> str:
+        """Map a detected language (Apple code, e.g. ``fr`` / ``zh-Hans``) to a translate locale."""
+        if d.lang is None:
+            raise TranslateError('could not detect the source language of the text')
+        try:
+            return utils.normalize_lang(d.lang, 'source', strict=False)
+        except ValueError:
+            raise TranslateError(
+                'detected source language {!r} is not supported by Apple Translate'.format(d.lang),
+                return_code=RETURN_CODE_UNSUPPORTED)
 
     async def translate_many(self, texts, dest='en_US', src=None, concurrency: int = 8):
         """Translate many texts with several concurrent requests (multiplexed on one HTTP/2
@@ -283,6 +344,26 @@ class Translator:
         return await asyncio.gather(*(one(t) for t in texts))
 
     async def detect(self, text):
-        """Not available: the BatchTranslation RPC requires an explicit source locale and the
-        service rejects ``auto`` (return_code 1304). No detection RPC is known for this service."""
-        raise NotImplementedError('Apple Translate online exposes no language detection')
+        """Detect the language of ``text`` on-device, with Apple's own model.
+
+        This is a byte-faithful pure-Python port of Apple's ``NLLanguageRecognizer`` (a Unicode
+        script detector followed by a small quantized neural net per script group) -- the same
+        detection Apple's Translate app runs locally before calling the service. It is fully
+        offline: no network, no token, works on any OS.
+
+        :param text: a string, or a list/tuple of strings.
+        :rtype: :class:`appletrans.models.Detected` (``lang`` is Apple's language code, e.g.
+                ``fr`` or ``zh-Hans``; ``confidence`` is Apple's probability), or a list of them
+                when a list is passed.
+        """
+        single = isinstance(text, str)
+        texts = [text] if single else list(text)
+        ident = _langid_identifier()
+
+        def _run():
+            return [ident.detect(t) for t in texts]
+
+        loop = asyncio.get_running_loop()
+        pairs = await loop.run_in_executor(None, _run)  # to_thread is 3.9+; this works on 3.7+
+        results = [Detected(lang=lang, confidence=conf) for lang, conf in pairs]
+        return results[0] if single else results
