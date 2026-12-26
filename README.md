@@ -33,11 +33,26 @@ async def main():
         rs = await t.translate(["Je fais un test", "Merci"], dest="german", src="french")
         print([x.text for x in rs])   # ['Ich mache einen Test', 'Danke']
 
+        # don't know the source? omit src (or pass src="auto") to detect it on-device
+        r = await t.translate("Bonjour le monde", dest="de")
+        print(r.text, r.src, r.extra_data["detected"])
+        # Hallo Welt fr_FR {'lang': 'fr', 'confidence': 0.9998}
+
+        # detect without translating (fully offline, no token, no network)
+        d = await t.detect("Это предложение на русском языке")
+        print(d.lang, d.confidence)   # ru 0.99...
+        ds = await t.detect(["Hello world", "Bonjour le monde", "こんにちは"])
+        print([x.lang for x in ds])   # ['en', 'fr', 'ja']
+
         # many requests multiplexed on one HTTP/2 connection
         rs = await t.translate_many(["un", "deux", "trois"], dest="en", src="fr")
 
 asyncio.run(main())
 ```
+
+With auto-detection a mixed-language list is split by detected language and still sent as the
+minimum number of batch requests; each result carries its detected source in
+`extra_data["detected"]`.
 
 Command line:
 
@@ -55,8 +70,27 @@ th_TH tr_TR uk_UA vi_VN zh_CN zh_TW`); every ordered pair is offered except
 `fr`, `FR`, `fr-fr`, `french` all become `fr_FR`. Pass `strict_languages=False` to send other
 well-formed locales and let the server decide.
 
-**The source language is required**: the service has no auto-detection (`auto`, empty and
-`und` sources are answered with return code 1304), so `detect()` raises `NotImplementedError`.
+Apple's service itself has no auto-detection (`auto`, empty and `und` sources are answered with
+return code 1304). appletrans fills the gap **on-device**: when `src` is omitted or `"auto"`, it
+identifies the language locally first, then translates with that source. A detected language that
+Apple does not offer raises `TranslateError` before any request is sent.
+
+### Language detection
+
+`detect(text)` returns `Detected(lang, confidence)` (or a list, for a list of texts). It is a
+byte-faithful pure-Python port of Apple's on-device `NLLanguageRecognizer`: Unicode script
+detection followed by a small per-script quantized neural net. It runs fully offline — no token,
+no network — and reproduces Apple's probabilities bit-for-bit on the reference build.
+
+`lang` is a plain language code (`fr`, `ru`, `ja`, ...), not a locale, and the set is wider than
+the 21 translation locales. Pass the result straight to `translate(src=...)`, or just use
+`src="auto"` to let `translate()` do it for you.
+
+The ~1 MB of trained model data is **not** bundled in the package. It is downloaded once from
+this project's GitHub release at install time and verified by SHA-256, with a lazy first-use
+fallback for wheel installs that skip the setup step. Fetch it manually with
+`python -m appletrans._langid_fetch` (or the `appletrans-fetch-langid` command), and point
+`APPLETRANS_LANGID_BASE_URL` at a mirror if you host the files yourself.
 
 ### Result object
 
