@@ -72,7 +72,7 @@ def get_readme():
     return get_file(os.path.dirname(__file__), 'README.rst')
 
 
-def install():
+def _setup():
     setup(
         name='appletrans',
         version=get_version(),
@@ -115,4 +115,4 @@ def install():
 
 
 if __name__ == "__main__":
-    install()
+    _setup()

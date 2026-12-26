@@ -19,6 +19,7 @@ import os
 import struct
 import sys
 import unicodedata
+from decimal import Decimal
 
 __all__ = ["detect", "probabilities", "LanguageIdentifier"]
 
@@ -129,7 +130,11 @@ def tanh_(x):
 # libsystem_m expf / log10f / __exp10f (x86_64), constants read from the process image (see ALGO.md)
 # ----------------------------------------------------------------------------------------------------------
 _EXP2_32 = [2.0 ** (j / 32) for j in range(32)]  # 2^(j/32) table; verified bit-identical to the binary's table
-_L10_TAB = [(math.log10(1 + j / 256), 1 / (1 + j / 256)) for j in range(256)]
+# log10(1+j/256) via Decimal (correctly rounded) instead of the platform's math.log10:
+# glibc's log10f differs by 1 ulp on ~1/3 of the entries, which breaks the bit-exact table
+# below. The argument 1+j/256 is exact in binary and IEEE division is correctly rounded, so
+# this reproduces the reference libm table on every platform.
+_L10_TAB = [(float(Decimal(1 + j / 256).log10()), 1 / (1 + j / 256)) for j in range(256)]
 # sha256 of the reference tables as dumped from libsystem_m (__exp10f/expf table @0x7FF81EE20158 / 0x..20028,
 # log10f table @0x7FF81EE10B30): the generated tables must reproduce them bit for bit.
 _TAB_SHA = "209671e316e6646592a513b9fc05003f3a55f54c41187dafd4d09d3ac566cade"

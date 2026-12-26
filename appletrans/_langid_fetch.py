@@ -91,6 +91,12 @@ def _fetch_one(name, digest, dest, base_url, timeout):
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+        # mkstemp creates the file mode 0600; widen it so a non-root user can read
+        # data that was installed as root (harmless no-op on Windows).
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
         os.replace(tmp, os.path.join(dest, name))
     finally:
         if os.path.exists(tmp):
